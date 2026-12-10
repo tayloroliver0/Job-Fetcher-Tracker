@@ -1,83 +1,79 @@
 # Job Fetcher and Application Tracker
 
-A command-line tool that pulls remote job listings from Remotive and Remote OK, lets you search and filter them, and tracks your applications in a local SQLite database.
+A command-line tool that pulls remote job listings into a local database, lets you search them, and keeps track of the ones you apply to.
 
-[Watch the demo](https://youtu.be/uDvNYVL4EAU) (recorded for v1, which used Remotive only)
+Oliver Taylor · [GitHub](https://github.com/tayloroliver0) · edX: tayloroliver0
+Started as my CS50P final project (submitted 26 September 2026) and extended afterwards. [Video demo](https://youtu.be/uDvNYVL4EAU) of the original version.
 
-## Features
+## What it does
 
-- Fetches job listings from two public APIs, Remotive and Remote OK
-- If one source is down, the other source's jobs are still saved. The tool tells you which source failed and offers a retry
-- Creates the jobs table on the first fetch and adds only new listings on later fetches, so there are no duplicates
-- Filters listings by keyword and category, and exports a filtered shortlist to CSV
-- Tracks applications: add a job, update its status, and attach notes. Updating a job that isn't in your tracker shows an error instead of failing silently
+- Fetches listings from two sources, Remotive and RemoteOK, and stores them in SQLite. Fetching again only adds listings you don't already have.
+- Strips the HTML out of job descriptions so they read as plain text in the terminal.
+- Searches by category and keyword, and exports any result set to CSV.
+- Tracks the jobs you care about: add one to the tracker, set its status, attach notes.
 
-## Getting started
+## Run it
 
-```bash
-git clone https://github.com/tayloroliver0/Job-Fetcher-Tracker.git
-cd Job-Fetcher-Tracker
+Python 3.9 or newer.
+
+```
 pip install -r requirements.txt
 python project.py
 ```
 
-The menu offers three options:
+The database (`jt.db`) and any CSV exports are created in the folder you run it from. Run the tests with `pytest`.
 
-1. **Fetch new listings** pulls the latest jobs from both sources.
-2. **Browse jobs** filters listings and optionally exports them to CSV.
-3. **Application tracker** adds a job to your tracker, updates its status, or attaches a note.
+The menu:
 
-## Running the tests
+1. **Fetch new listings.** Pulls from both sources, reports how many were new, and offers a retry if a source failed.
+2. **Browse jobs.** Asks for a category and a keyword; leave either blank to skip it. The keyword is matched against every text column. Results can be saved to CSV.
+3. **Application tracker.** Enter a job ID, then add it to the tracker, set a status, or add a note. Status is free text, so use whatever words you like.
+4. **Exit.**
 
-```bash
-pytest
-```
+## How it's put together
 
-## How it works
+Everything lives in `project.py`.
 
-| File | Purpose |
-| --- | --- |
-| `project.py` | The main program: a command-line menu, a `Pipeline` class that manages the SQLite tables, and a `Job` class |
-| `test_project.py` | Tests for `export_shortlist`, `clean_description`, `fetch_jobs`, and the network failure paths |
-| `requirements.txt` | Python dependencies |
+| Part | Job |
+|---|---|
+| `fetch_jobs`, `fetch_remoteok_jobs` | One function per source. They fetch and nothing else. |
+| `normfetch_jobs` | Maps both sources onto one shared shape and returns the jobs plus a list of any sources that failed, so one source being down doesn't lose the other. |
+| `clean_description` | Turns HTML descriptions into plain text. |
+| `Pipeline` | The database layer: `store_jobs`, `list_jobs`, `add_application`, `adj_status`, `add_note`. |
+| `Job` | A listing, with a readable `__str__` and a tuple form for CSV export. |
+| `export_shortlist` | Writes a list of jobs to CSV. |
 
-**Fetching.** `fetch_jobs` and `fetch_remoteok_jobs` each call one API and raise an exception if the request fails. `normfetch_jobs` converts both sources into the same dictionary shape, catches each source's failure separately, and returns the jobs plus a list of failures. The menu stores whatever came back, then prints each failure and asks whether to retry. `clean_description` strips the HTML from each description, and `store_jobs` inserts only the jobs that aren't already in the table.
+Two tables: `Jobs` holds listings, and `Applications` holds status and notes, linked to a job by its ID. Foreign keys are on, so you can't track a job that isn't in `Jobs`.
 
-**Browsing.** The chosen filters build a SQL query against the jobs table. Each result becomes a `Job` object that prints cleanly in the terminal, and `export_shortlist` writes the filtered jobs to a CSV file.
+## Decisions
 
-**Tracking.** The `Pipeline` methods `add_application`, `adj_status` and `add_note` write to a separate applications table. Adding a job that is already tracked, or one that doesn't exist, gives a different clear error for each case. Updating or annotating a job that isn't tracked yet reports an error instead of doing nothing.
+**SQLite instead of a flat file.** I needed the data to persist, but also to filter it and update single rows later. A flat file would have meant reading everything and writing my own logic for each operation. SQLite does that already.
 
-**Testing.** The tests use temporary file paths and test data, so they never write to your real files. They replace `requests.get` and the fetch functions with fakes, so no test makes a real network request. The failure tests check that a network error escapes `fetch_jobs` and that one failing source doesn't lose the other source's jobs. `Pipeline` takes the database path as a parameter, which lets tests run against a temporary database.
+**Two tables instead of one.** I first considered putting status and notes on the jobs table. Every job you never apply to would then carry empty columns that mean nothing for it, so tracking got its own table.
 
-## Design decisions
+**`clean_description` takes the jobs as an argument.** It originally called `fetch_jobs()` itself, which meant every test made a real network request. Passing the jobs in means a test controls exactly what the function sees.
 
-**SQLite instead of a flat file.** I needed data that persists and can be queried and updated row by row. A flat file would have meant reading everything and writing custom filtering logic for each operation, while SQLite provides all of that built in.
+**One normalising step for all sources.** RemoteOK and Remotive describe jobs differently. Mapping both onto one shape in `normfetch_jobs` keeps the database and the menu from caring where a listing came from, and adding a third source means writing one fetcher and one mapping.
 
-**Two tables instead of one.** I considered putting application status and notes as columns on the jobs table. I separated them because every job you haven't applied to would carry placeholder values in columns that don't apply to it.
+**What I cut.** My first design had a scorer for job fit and a log of every status change. I dropped both: overwriting a status is fine for this, and scoring wasn't needed for a first version.
 
-**Functions take data as parameters instead of fetching it.** `clean_description` originally called `fetch_jobs()` internally. While writing its test I realized that would trigger a real network request every time, so I passed the data in instead. I later did the same for `store_jobs`, and `Pipeline` takes its database path as a parameter for the same reason: tests can supply their own inputs.
+## What changed after the course
 
-**Errors travel to the layer that can act on them.** The fetch functions raise on failure and never print or prompt. `normfetch_jobs` collects each source's failure as data, and the menu is the only place that talks to the user. This is what lets the menu offer a retry without losing the jobs from the source that worked.
+- **A bug I found while writing tests.** Remotive and RemoteOK number their jobs separately, so the same ID can belong to two different jobs, and the second was silently thrown away by the duplicate check. RemoteOK jobs are now stored with a negative ID, so the two sources can't collide. `test_same_id_from_both_sources_keeps_both_jobs` fails on the old code.
+- Fetching now prints how many listings were new.
+- Updating the status of a job that isn't in your tracker used to say the job didn't exist at all. It now says it isn't in your tracker.
+- RemoteOK listings with missing optional fields (salary, location, description) no longer crash the fetch.
+- The `Pipeline` methods, the RemoteOK mapping and the menu loop now have tests. There are 39 in total, run against throwaway databases so your own data is never touched.
+- The requirements file is spelled correctly, so the install command above works.
 
-**What I cut from v1.** I planned a `Scorer` class to rate job fit and a status history that logged every change. I dropped the history because letting the user overwrite a status was enough, and I dropped scoring because v1 didn't need it.
+## Known limits
 
-## Known limitations
-
-- **Jobs are deduplicated by ID alone.** The two sources number their jobs independently, so a collision would silently skip a job. Their ID ranges don't overlap today, but nothing guarantees it.
-- **Remote OK jobs have no category or job type.** The API only provides a list of tags, so filtering by category returns Remotive jobs only.
-- **Remote OK salaries are shown as the raw range.** The API doesn't say whether a range is hourly or yearly, so I don't guess.
-- **A retry re-fetches both sources.** This is harmless because duplicates are skipped, but it makes one extra request to a source that already worked.
-
-## Roadmap
-
-- Expand test coverage to the remaining `Pipeline` methods
-- Retry only the source that failed
-- Add an AI job-fit scorer using the Anthropic API
+- RemoteOK listings have no category or job type, so a category filter only returns Remotive jobs. A keyword search covers both.
+- Listings are never removed. A job that has closed stays in your database until you delete `jt.db`.
+- If you used the earlier version, RemoteOK jobs you stored before the fix have positive IDs and will appear again with negative ones on the next fetch. Delete `jt.db` for a clean start if you haven't tracked anything yet.
+- No way to delete a tracked job or clear a status.
+- Tested against mocked responses, not live in CI, so a change to either site's API will show up as a failed fetch rather than a failed test.
 
 ## Data sources
 
-Job listings come from [Remotive](https://remotive.com) and [Remote OK](https://remoteok.com).
-
-## Author
-
-Oliver Taylor: [github.com/tayloroliver0](https://github.com/tayloroliver0)
+Listings come from [Remotive](https://remotive.com) and [RemoteOK](https://remoteok.com). Both ask for attribution and fair use, and Remotive asks that its jobs not be passed on to other job sites and not be requested more often than needed. This is a personal tool: fetch once or twice a day, not on a loop, and read each site's terms before building on it.

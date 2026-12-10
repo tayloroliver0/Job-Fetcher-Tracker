@@ -1,0 +1,8 @@
+jt.db
+*.csv
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.env
+.DS_Store

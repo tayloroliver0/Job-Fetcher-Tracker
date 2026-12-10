@@ -1,4 +1,4 @@
-import json , requests , sys , sqlite3, csv
+import requests, sys, sqlite3, csv
 from bs4 import BeautifulSoup
 
 def main():
@@ -12,7 +12,20 @@ def main():
         )
 
         if userselect == "1":
-            pipeline.store_jobs()
+                while True: 
+                    normjobs, fails = normfetch_jobs()
+                    added = pipeline.store_jobs(normjobs)
+                    print(f"\nFetched {len(normjobs)} listings, {added} new.")
+                    if fails:
+                        for name, error in fails:
+                            print(f"\033[1;31mERROR: {name}: {error}\033[0m")
+                        answer = input("Retry? (y/n): ")
+                        if answer == "y":
+                            continue  
+                        else:
+                            break
+                    if not fails:
+                        break
         elif userselect == "2":
             category = input("Category? ")
             keyword = input("Keyword? ")
@@ -75,18 +88,18 @@ class Job:
 
 
 class Pipeline:
-    def __init__(self):
-        self.con = sqlite3.connect("jt.db") 
+    def __init__(self, dbpath="jt.db"):
+        self.con = sqlite3.connect(dbpath)
         self.cur = self.con.cursor()
         self.cur.execute("PRAGMA foreign_keys = ON")
         self.cur.execute("CREATE TABLE IF NOT EXISTS Jobs (Id INTEGER UNIQUE, Title, Company_Name, Salary, Job_Type, Required_Candidate_Location, Category, Description)")
         self.cur.execute("CREATE TABLE IF NOT EXISTS Applications (Application_ID INTEGER PRIMARY KEY AUTOINCREMENT, Job_ID INTEGER UNIQUE REFERENCES Jobs(Id), Status, Notes)")
 
-    def store_jobs(self):
-        rawjobs = fetch_jobs()
-        jobs = clean_description(jobs=rawjobs)
-        filledtable = self.cur.executemany("INSERT INTO Jobs VALUES(:id, :title, :company_name, :salary, :job_type, :candidate_required_location, :category, :description) ON CONFLICT (Id) DO NOTHING",jobs)
+    def store_jobs(self, jobs):
+        jobs = clean_description(jobs=jobs)
+        self.cur.executemany("INSERT INTO Jobs VALUES(:id, :title, :company_name, :salary, :job_type, :candidate_required_location, :category, :description) ON CONFLICT (Id) DO NOTHING",jobs)
         self.con.commit()
+        return self.cur.rowcount
 
     def list_jobs(self, category=None, keyword=None):
         conditions = []
@@ -107,7 +120,7 @@ class Pipeline:
             query = f"SELECT * FROM Jobs WHERE {conditions}"
         else:
             query = "SELECT * FROM Jobs"
-            values = ""
+            values = []
         
         self.cur.execute(query,values)
         jobs = self.cur.fetchall()
@@ -119,25 +132,96 @@ class Pipeline:
         try:
             self.cur.execute("INSERT INTO Applications(Job_ID) VALUES(?)", (trackjobid,))
             self.con.commit()
-        except sqlite3.IntegrityError:
-            print("\n\033[1;31mERROR: THIS JOB ID ALREADY EXISTS IN YOUR TRACKER\033[0m")
+        except sqlite3.IntegrityError as e:
+            if "UNIQUE" in str(e):
+                print("\n\033[1;31mERROR: THIS JOB ID ALREADY EXISTS IN YOUR TRACKER\033[0m")
+            elif "FOREIGN KEY" in str(e):
+                print("\n\033[1;31mERROR: THIS JOB ID DOES NOT EXIST. CHECK THE ID FROM BROWSE\033[0m")
+            else:
+                raise
     def adj_status(self, trackjobid, status):
             self.cur.execute("UPDATE Applications SET Status = ? WHERE Job_ID = ?", (status,trackjobid))
-            self.con.commit()
+            if self.cur.rowcount == 0:
+                print("\n\033[1;31mERROR: THIS JOB ID DOES NOT EXIST IN YOUR TRACKER\033[0m")
+            else:self.con.commit()
     def add_note(self, trackjobid, note):
             self.cur.execute("UPDATE Applications SET Notes = ? WHERE Job_ID = ?", (note,trackjobid))
-            self.con.commit()
-        
-# Calls Remotive, parse JSON, returns a dict for each job.
+            if self.cur.rowcount == 0:
+                print("\n\033[1;31mERROR: THIS JOB ID DOES NOT EXIST IN YOUR TRACKER\033[0m")
+            else:
+                self.con.commit()
+
 def fetch_jobs():
-    r =requests.get("https://remotive.com/api/remote-jobs?search=")
-    o = r.json()
-    return o["jobs"]
+    try:
+        r =requests.get("https://remotive.com/api/remote-jobs?search=", timeout=10)
+        r.raise_for_status()
+        o = r.json()
+        return o["jobs"]
+    except requests.ConnectionError:
+        print("\n\033[1;31mERROR: UNABLE TO CONNECT TO SERVER\033[0m")
+        raise
+
+def fetch_remoteok_jobs():
+    try:
+        r = requests.get("https://remoteok.com/api", timeout=10)
+        r.raise_for_status()
+        o = r.json()
+        return o[1:]
+    except requests.ConnectionError:
+        print("\n\033[1;31mERROR: UNABLE TO CONNECT TO SERVER\033[0m")
+        raise
+
+def clean_salary(min, max):
+    if not max:
+        return "Not Listed"
+    else:
+        return f"${min} - ${max}"
+
+def normfetch_jobs():
+    normjobs = []
+    fails = []
+    try:
+        remotive_jobs = fetch_jobs()
+        for job in remotive_jobs:
+            normjob = {
+                "id": job["id"],
+                "title": job["title"],
+                "company_name": job["company_name"],
+                "salary": job["salary"],
+                "job_type": job["job_type"],
+                "candidate_required_location": job["candidate_required_location"],
+                "category": job["category"],
+                "description": job["description"]
+            }
+            normjobs.append(normjob)
+    except requests.RequestException as e :
+        fails.append(("remotive", e))
+    try:
+        remoteok_jobs = fetch_remoteok_jobs()
+        for job in remoteok_jobs:
+            # RemoteOK and Remotive number their jobs separately, so the same
+            # id can appear in both. RemoteOK ids are stored as negatives so
+            # the two sources can never overwrite each other.
+            normjob = {
+                "id": -int(job["id"]),
+                "title": job["position"],
+                "company_name": job["company"],
+                "salary": clean_salary(min=job.get("salary_min"), max=job.get("salary_max")),
+                "job_type": None,
+                "candidate_required_location": job.get("location"),
+                "category": None,
+                "description": job.get("description")
+            }
+            normjobs.append(normjob)
+    except requests.RequestException as e:
+        fails.append(("remoteok", e))
+    return normjobs, fails
+
 
 #Cleans Description for each Job.
 def clean_description(jobs):
     for job in jobs:
-        dirtydescription = job["description"]
+        dirtydescription = job["description"] or ""
         soup = BeautifulSoup(dirtydescription, 'html.parser')
         description = soup.get_text()
         job["description"] = description
